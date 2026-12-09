@@ -1,0 +1,408 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © BullBearWizard318
+//@version=5
+// Pane 1 (Main Chart Overlay): A4P Short-Term Strategy — Smoothed HA + CMSub + ADX/DI + ATRS + VSA/AD + Bayesian Posterior + Game-Theory EV
+strategy(
+     "A4P Bayes + VSA/AD + EV Strategy",
+     shorttitle="A4P-BayesEV-Strat",
+     overlay=true,
+     initial_capital=10000,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=100,
+     commission_type=strategy.commission.percent,
+     commission_value=0.05,
+     slippage=1,
+     pyramiding=0,
+     calc_on_every_tick=false,
+     process_orders_on_close=false,
+     max_labels_count=500,
+     max_lines_count=500)
+
+// =============================================================================
+// 1. Shared Engine Inputs (Keep in Sync with A4P-BayesEV-Sub Lower-Pane Indicator)
+// =============================================================================
+grp_p1 = "1. Smoothed HA Reference (Pane 1)"
+ha_len1 = input.int(10, "Smoothed HA Length 1", minval=1, group=grp_p1)
+ha_len2 = input.int(10, "Smoothed HA Length 2", minval=1, group=grp_p1)
+
+grp_p2 = "2. CMSub Momentum & Flow (Pane 2)"
+rsi_length  = input.int(14, "RSI Length", minval=2, group=grp_p2)
+macd_short  = input.int(12, "MACD Fast", minval=2, group=grp_p2)
+macd_long   = input.int(26, "MACD Slow", minval=5, group=grp_p2)
+macd_signal = input.int(9, "MACD Signal", minval=2, group=grp_p2)
+atr_length  = input.int(14, "ATR Length", minval=2, group=grp_p2)
+macd_scale  = input.float(4.0, "MACD Volatility Sensitivity", minval=0.5, maxval=10.0, step=0.5, group=grp_p2)
+mfi_length  = input.int(14, "MFI Length", minval=2, group=grp_p2)
+comp_smooth = input.int(2, "Composite Light Smoothing", minval=1, maxval=10, group=grp_p2)
+signal_len  = input.int(7, "Composite Signal EMA", minval=2, maxval=30, group=grp_p2)
+
+grp_p3 = "3. ADX / DI & ATRS Reference (Panes 3 & 4)"
+adx_len     = input.int(14, "ADX / DI Length", minval=2, group=grp_p3)
+adx_min_th  = input.float(20.0, "Minimum ADX Threshold", minval=5.0, maxval=50.0, step=1.0, group=grp_p3)
+adx_dyn_len = input.int(50, "ADX Dynamic Threshold Period", minval=5, maxval=200, step=5, group=grp_p3)
+use_dyn_adx = input.bool(false, "Use Dynamic ADX Threshold", group=grp_p3)
+atrs_mult   = input.float(1.0, "ATRS Key Value (Multiplier)", minval=0.1, step=0.1, group=grp_p3)
+atrs_len    = input.int(14, "ATRS ATR Period", minval=1, group=grp_p3)
+
+grp_vsa = "4. VSA & Accumulation/Distribution"
+ad_ema_len      = input.int(21, "A/D Line EMA Length", minval=5, group=grp_vsa)
+vsa_vol_len     = input.int(50, "Volume SMA Length", minval=10, maxval=200, step=5, group=grp_vsa)
+vsa_vol_mult    = input.float(1.5, "VSA Surge Volume Mult", minval=1.0, step=0.1, group=grp_vsa)
+vsa_narrow_mult = input.float(0.7, "VSA Narrow Spread Mult (x ATR)", minval=0.2, maxval=1.2, step=0.05, group=grp_vsa)
+
+grp_bgt = "5. Bayesian & Game-Theory EV"
+bayes_decay    = input.float(0.12, "Prior Mean-Reversion Decay", minval=0.01, maxval=0.50, step=0.01, group=grp_bgt)
+bayes_sens     = input.float(0.65, "Bayesian Likelihood Sensitivity", minval=0.1, maxval=2.0, step=0.05, group=grp_bgt)
+min_post_prob  = input.float(0.58, "Min Effective Posterior Prob", minval=0.50, maxval=0.90, step=0.02, group=grp_bgt)
+min_ev_atr     = input.float(0.05, "Min Entry EV (x ATR)", minval=-0.50, maxval=2.00, step=0.05, group=grp_bgt)
+crowd_pen_w    = input.float(0.18, "Game-Theory Crowding Penalty", minval=0.0, maxval=0.50, step=0.02, group=grp_bgt)
+stop_mult      = input.float(2.5, "Stop Distance (x ATR)", minval=0.1, step=0.1, group=grp_bgt)
+use_partial_tp = input.bool(true, "Use Partial TP (T1 + T2)", group=grp_bgt)
+t1_r           = input.float(1.0, "Target 1 (R)", minval=0.2, step=0.1, group=grp_bgt)
+t1_qty_pct     = input.float(50.0, "Target 1 Close %", minval=10.0, maxval=90.0, step=5.0, group=grp_bgt)
+t2_r           = input.float(1.5, "Target 2 (R)", minval=0.2, step=0.1, group=grp_bgt)
+friction_atr   = input.float(0.08, "Round-Trip Friction Cost (x ATR)", minval=0.0, maxval=0.50, step=0.01, group=grp_bgt)
+
+// =============================================================================
+// 2. Strategy Execution, Risk & Backtest Controls
+// =============================================================================
+grp_exec = "6. Strategy Gates & Execution"
+trade_dir      = input.string("Both", "Trade Direction", options=["Both", "Long Only", "Short Only"], group=grp_exec)
+req_ha_align   = input.bool(true, "Require Smoothed HA Alignment", group=grp_exec)
+req_adx_ok     = input.bool(true, "Veto Weak-DI Chop", group=grp_exec)
+req_ad_align   = input.bool(false, "Require A/D Confirmation", group=grp_exec)
+veto_absorp    = input.bool(true, "Veto Entry on VSA Absorption", group=grp_exec)
+cooldown_bars  = input.int(3, "Cooldown Bars After Exit", minval=0, maxval=50, group=grp_exec)
+move_be_on_t1  = input.bool(true, "Move Stop to Breakeven After T1", group=grp_exec)
+use_atrs_trail = input.bool(false, "Trail Stop with ATRS", group=grp_exec)
+exit_on_flip   = input.bool(true, "Exit on Opposite Posterior/EV Flip", group=grp_exec)
+
+grp_risk = "7. Position Sizing & Backtest Window"
+use_risk_sizing  = input.bool(true, "Use Risk-Based Position Sizing", group=grp_risk)
+risk_per_trade   = input.float(1.0, "Risk per Trade (% Equity)", minval=0.1, maxval=10.0, step=0.1, group=grp_risk)
+max_equity_pct   = input.float(100.0, "Max Position Size (% Equity)", minval=5.0, maxval=300.0, step=5.0, group=grp_risk)
+use_date_filter  = input.bool(false, "Enable Backtest Date Range", group=grp_risk)
+start_time       = input.time(timestamp("2024-01-01 00:00 +0000"), "Backtest Start", group=grp_risk)
+end_time         = input.time(timestamp("2030-12-31 23:59 +0000"), "Backtest End", group=grp_risk)
+use_session      = input.bool(false, "Enable Intraday Session Filter", group=grp_risk)
+trade_session    = input.session("0930-1545", "Trading Session (Exchange Time)", group=grp_risk)
+flat_eod         = input.bool(false, "Flatten Outside Session", group=grp_risk)
+
+grp_vis = "8. Chart Visuals & HUD"
+show_ha_band   = input.bool(true, "Show Smoothed HA Ribbon", group=grp_vis)
+show_atrs_line = input.bool(true, "Show ATRS Trailing Line", group=grp_vis)
+show_levels    = input.bool(true, "Show Active SL / T1 / T2 Levels", group=grp_vis)
+show_hud       = input.bool(true, "Show Live Bayes/EV HUD Table", group=grp_vis)
+
+// =============================================================================
+// Helpers
+// =============================================================================
+clamp01(float x) =>
+    math.max(0.0, math.min(1.0, x))
+
+sigmoid(float x) =>
+    1.0 / (1.0 + math.exp(-math.max(-12.0, math.min(12.0, x))))
+
+// =============================================================================
+// Core Engine (Mirrored 1:1 with A4P-BayesEV-Sub)
+// =============================================================================
+// Pane 1: Smoothed Heikin Ashi
+o1 = ta.ema(open, ha_len1)
+c1 = ta.ema(close, ha_len1)
+h1 = ta.ema(high, ha_len1)
+l1 = ta.ema(low, ha_len1)
+haclose = (o1 + h1 + l1 + c1) / 4.0
+var float haopen = na
+haopen := na(haopen[1]) ? (o1 + c1) / 2.0 : (haopen[1] + haclose[1]) / 2.0
+ha_o2 = ta.ema(haopen, ha_len2)
+ha_c2 = ta.ema(haclose, ha_len2)
+p1_bull = ha_c2 > ha_o2 and close >= ha_c2
+p1_bear = ha_c2 < ha_o2 and close <= ha_c2
+
+// Pane 2: CMSub Momentum & Flow
+rsi_score = clamp01(nz(ta.rsi(close, rsi_length), 50.0) / 100.0)
+[_, _, macd_hist] = ta.macd(close, macd_short, macd_long, macd_signal)
+atr = ta.atr(atr_length)
+macd_z = atr > 0.0 ? (macd_hist / atr) * macd_scale : 0.0
+macd_score = 0.5 + 0.5 * (macd_z / (1.0 + math.abs(macd_z)))
+
+avg_vol = ta.sma(volume, vsa_vol_len)
+has_vol = not na(volume) and not na(avg_vol) and avg_vol > 0.0
+mfi_raw = ta.mfi(hlc3, mfi_length)
+mfi_val = has_vol ? nz(mfi_raw, 50.0) : 50.0
+mfi_score = clamp01(mfi_val / 100.0)
+
+eff_w_mfi = has_vol ? 0.30 : 0.0
+w_sum = 0.40 + 0.30 + eff_w_mfi
+base_metric = (rsi_score * 0.40 + macd_score * 0.30 + mfi_score * eff_w_mfi) / w_sum
+comp_raw = clamp01(base_metric) * 100.0
+comp_ema = ta.ema(comp_raw, comp_smooth)
+composite = comp_smooth > 1 ? comp_ema : comp_raw
+comp_sig  = ta.ema(composite, signal_len)
+
+// Pane 3: ADX / DI + Dynamic Threshold
+[di_plus, di_minus, adx] = ta.dmi(adx_len, adx_len)
+adx_dyn_th = math.max(nz(ta.sma(adx, adx_dyn_len), adx_min_th), adx_min_th)
+adx_eff_th = use_dyn_adx ? adx_dyn_th : adx_min_th
+weak_di = ((di_plus > adx_eff_th and di_minus < adx_eff_th) or (di_minus > adx_eff_th and di_plus < adx_eff_th)) and (adx < adx_eff_th)
+
+// Pane 4 Reference: ATR Trailing Stop (ATRS)
+atrs_nloss = atrs_mult * ta.atr(atrs_len)
+var float atrs_stop = na
+prev_atrs = nz(atrs_stop[1], close)
+if close > prev_atrs and close[1] > prev_atrs
+    atrs_stop := math.max(prev_atrs, close - atrs_nloss)
+else if close < prev_atrs and close[1] < prev_atrs
+    atrs_stop := math.min(prev_atrs, close + atrs_nloss)
+else
+    atrs_stop := close > prev_atrs ? close - atrs_nloss : close + atrs_nloss
+
+// VSA & Accumulation/Distribution
+rel_vol   = has_vol ? volume / avg_vol : 1.0
+spread    = high - low
+rel_range = atr > 0.0 ? spread / atr : 1.0
+close_pos = spread > 0.0 ? (close - low) / spread : 0.5
+
+ad_line = ta.accdist
+ad_ema  = ta.ema(ad_line, ad_ema_len)
+ad_bull = has_vol and ad_line > ad_ema and ad_line >= ad_line[1]
+ad_bear = has_vol and ad_line < ad_ema and ad_line <= ad_line[1]
+
+vsa_absorption  = has_vol and rel_vol >= vsa_vol_mult and rel_range < vsa_narrow_mult
+vsa_bull_thrust = has_vol and rel_vol >= 1.15 and close_pos >= 0.70 and not vsa_absorption
+vsa_bear_thrust = has_vol and rel_vol >= 1.15 and close_pos <= 0.30 and not vsa_absorption
+
+// Bayesian Posterior Updating
+ev_p1  = p1_bull ? 0.65 : p1_bear ? -0.65 : 0.0
+ev_p2  = (composite - 50.0) / 25.0 + (composite > comp_sig ? 0.35 : -0.35)
+ev_p3  = weak_di ? 0.0 : math.max(-1.2, math.min(1.2, (di_plus - di_minus) / 20.0)) * (adx >= adx_eff_th ? 1.0 : 0.4)
+ev_p4  = atr > 0.0 ? math.max(-1.0, math.min(1.0, (close - atrs_stop) / (1.5 * atr))) : 0.0
+ev_ad  = ad_bull ? 0.55 : ad_bear ? -0.55 : 0.0
+ev_vsa = vsa_bull_thrust ? 0.50 : vsa_bear_thrust ? -0.50 : (close_pos - 0.5) * 0.40
+
+evidence_score = (ev_p1 + ev_p2 + ev_p3 + ev_p4 + ev_ad + ev_vsa) * bayes_sens
+lik_bull = sigmoid(evidence_score)
+lik_bear = sigmoid(-evidence_score)
+
+var float post_bull = 0.50
+prior_bull = math.max(0.04, math.min(0.96, (1.0 - bayes_decay) * nz(post_bull[1], 0.50) + bayes_decay * 0.50))
+
+num_b = prior_bull * lik_bull
+den_b = num_b + (1.0 - prior_bull) * lik_bear
+post_bull := den_b > 0.0 ? math.max(0.02, math.min(0.98, num_b / den_b)) : 0.50
+post_bear = 1.0 - post_bull
+
+// Game-Theory Effective Prob & Net EV (ATR units)
+stretch_long  = atr > 0.0 ? math.max(0.0, (close - atrs_stop) / atr - 1.5) / 2.5 : 0.0
+stretch_short = atr > 0.0 ? math.max(0.0, (atrs_stop - close) / atr - 1.5) / 2.5 : 0.0
+ob_crowd      = math.max(0.0, (composite - 65.0) / 25.0)
+os_crowd      = math.max(0.0, (35.0 - composite) / 25.0)
+
+pen_long  = crowd_pen_w * math.min(1.0, 0.5 * stretch_long + 0.5 * ob_crowd) + (vsa_absorption ? 0.08 : 0.0)
+pen_short = crowd_pen_w * math.min(1.0, 0.5 * stretch_short + 0.5 * os_crowd) + (vsa_absorption ? 0.08 : 0.0)
+
+p_eff_long  = clamp01(post_bull - pen_long)
+p_eff_short = clamp01(post_bear - pen_short)
+
+eff_r_mult = use_partial_tp ? (t1_qty_pct / 100.0) * t1_r + (1.0 - t1_qty_pct / 100.0) * t2_r : t2_r
+reward_atr = eff_r_mult * stop_mult
+risk_atr   = stop_mult
+
+ev_long_atr  = p_eff_long  * reward_atr - (1.0 - p_eff_long)  * risk_atr - friction_atr
+ev_short_atr = p_eff_short * reward_atr - (1.0 - p_eff_short) * risk_atr - friction_atr
+net_ev_atr   = ev_long_atr - ev_short_atr
+
+// =============================================================================
+// 3. Entry / Exit Signal Logic & Risk Management
+// =============================================================================
+in_date_range = not use_date_filter or (time >= start_time and time <= end_time)
+in_session    = not use_session or not na(time(timeframe.period, trade_session))
+can_trade_win = in_date_range and in_session and not na(atr) and atr > 0.0
+
+allow_long  = trade_dir == "Both" or trade_dir == "Long Only"
+allow_short = trade_dir == "Both" or trade_dir == "Short Only"
+
+var int last_exit_bar = -1000
+if strategy.position_size == 0 and strategy.position_size[1] != 0
+    last_exit_bar := bar_index
+
+cooldown_ok = (bar_index - last_exit_bar) >= cooldown_bars
+
+ha_ok_long   = not req_ha_align or p1_bull
+ha_ok_short  = not req_ha_align or p1_bear
+adx_ok       = not req_adx_ok or not weak_di
+ad_ok_long   = not req_ad_align or not has_vol or ad_bull
+ad_ok_short  = not req_ad_align or not has_vol or ad_bear
+absorp_ok    = not veto_absorp or not vsa_absorption
+
+long_setup  = p_eff_long  >= min_post_prob and ev_long_atr  >= min_ev_atr and net_ev_atr > 0.0 and ha_ok_long  and adx_ok and ad_ok_long  and absorp_ok
+short_setup = p_eff_short >= min_post_prob and ev_short_atr >= min_ev_atr and net_ev_atr < 0.0 and ha_ok_short and adx_ok and ad_ok_short and absorp_ok
+
+long_entry_cond  = can_trade_win and allow_long  and cooldown_ok and strategy.position_size == 0 and long_setup
+short_entry_cond = can_trade_win and allow_short and cooldown_ok and strategy.position_size == 0 and short_setup
+
+// Position Sizing Helper
+stop_dist = stop_mult * atr
+calc_qty(float dist) =>
+    float pv = syminfo.pointvalue > 0.0 ? syminfo.pointvalue : 1.0
+    float max_qty = close > 0.0 ? (strategy.equity * (max_equity_pct / 100.0)) / (close * pv) : 0.0
+    float risk_qty = dist > 0.0 ? (strategy.equity * (risk_per_trade / 100.0)) / (dist * pv) : 0.0
+    float raw_qty = use_risk_sizing ? math.min(risk_qty, max_qty) : max_qty
+    math.max(0.0, raw_qty)
+
+// Track Active Trade Levels
+var float tr_stop_dist = na
+var float tr_stop      = na
+var float tr_t1        = na
+var float tr_t2        = na
+var bool  tr_t1_hit    = false
+
+// Submit New Entries
+if long_entry_cond
+    float q = calc_qty(stop_dist)
+    if q > 0.0
+        tr_stop_dist := stop_dist
+        tr_stop      := close - stop_dist
+        tr_t1        := close + t1_r * stop_dist
+        tr_t2        := close + t2_r * stop_dist
+        tr_t1_hit    := false
+        strategy.entry("Long", strategy.long, qty=q)
+        if use_partial_tp
+            strategy.exit("L-T1", from_entry="Long", qty_percent=t1_qty_pct, limit=tr_t1, stop=tr_stop)
+            strategy.exit("L-T2", from_entry="Long", limit=tr_t2, stop=tr_stop)
+        else
+            strategy.exit("L-Exit", from_entry="Long", limit=tr_t2, stop=tr_stop)
+
+if short_entry_cond
+    float q = calc_qty(stop_dist)
+    if q > 0.0
+        tr_stop_dist := stop_dist
+        tr_stop      := close + stop_dist
+        tr_t1        := close - t1_r * stop_dist
+        tr_t2        := close - t2_r * stop_dist
+        tr_t1_hit    := false
+        strategy.entry("Short", strategy.short, qty=q)
+        if use_partial_tp
+            strategy.exit("S-T1", from_entry="Short", qty_percent=t1_qty_pct, limit=tr_t1, stop=tr_stop)
+            strategy.exit("S-T2", from_entry="Short", limit=tr_t2, stop=tr_stop)
+        else
+            strategy.exit("S-Exit", from_entry="Short", limit=tr_t2, stop=tr_stop)
+
+// Anchor Exact Levels to Fill Price on First Bar of Position
+if strategy.position_size > 0 and strategy.position_size[1] <= 0
+    float ep = strategy.position_avg_price
+    float d  = nz(tr_stop_dist, stop_dist)
+    tr_stop   := ep - d
+    tr_t1     := ep + t1_r * d
+    tr_t2     := ep + t2_r * d
+    tr_t1_hit := false
+
+if strategy.position_size < 0 and strategy.position_size[1] >= 0
+    float ep = strategy.position_avg_price
+    float d  = nz(tr_stop_dist, stop_dist)
+    tr_stop   := ep + d
+    tr_t1     := ep - t1_r * d
+    tr_t2     := ep - t2_r * d
+    tr_t1_hit := false
+
+// Manage Open Long Position
+if strategy.position_size > 0
+    if use_partial_tp and not tr_t1_hit and high >= tr_t1
+        tr_t1_hit := true
+        if move_be_on_t1
+            tr_stop := math.max(tr_stop, strategy.position_avg_price)
+    if use_atrs_trail and atrs_stop < close
+        tr_stop := math.max(tr_stop, atrs_stop)
+
+    if use_partial_tp
+        if not tr_t1_hit
+            strategy.exit("L-T1", from_entry="Long", qty_percent=t1_qty_pct, limit=tr_t1, stop=tr_stop)
+        strategy.exit("L-T2", from_entry="Long", limit=tr_t2, stop=tr_stop)
+    else
+        strategy.exit("L-Exit", from_entry="Long", limit=tr_t2, stop=tr_stop)
+
+    if exit_on_flip and p_eff_short >= min_post_prob and ev_short_atr >= min_ev_atr
+        strategy.close("Long", comment="Bayes Flip")
+    else if flat_eod and use_session and not in_session
+        strategy.close("Long", comment="Session Flat")
+
+// Manage Open Short Position
+if strategy.position_size < 0
+    if use_partial_tp and not tr_t1_hit and low <= tr_t1
+        tr_t1_hit := true
+        if move_be_on_t1
+            tr_stop := math.min(tr_stop, strategy.position_avg_price)
+    if use_atrs_trail and atrs_stop > close
+        tr_stop := math.min(tr_stop, atrs_stop)
+
+    if use_partial_tp
+        if not tr_t1_hit
+            strategy.exit("S-T1", from_entry="Short", qty_percent=t1_qty_pct, limit=tr_t1, stop=tr_stop)
+        strategy.exit("S-T2", from_entry="Short", limit=tr_t2, stop=tr_stop)
+    else
+        strategy.exit("S-Exit", from_entry="Short", limit=tr_t2, stop=tr_stop)
+
+    if exit_on_flip and p_eff_long >= min_post_prob and ev_long_atr >= min_ev_atr
+        strategy.close("Short", comment="Bayes Flip")
+    else if flat_eod and use_session and not in_session
+        strategy.close("Short", comment="Session Flat")
+
+if strategy.position_size == 0 and strategy.position_size[1] != 0
+    tr_stop   := na
+    tr_t1     := na
+    tr_t2     := na
+    tr_t1_hit := false
+
+// =============================================================================
+// 4. Main Chart Visuals (Pane 1 Overlay)
+// =============================================================================
+ha_bull_col = color.new(#00e676, 30)
+ha_bear_col = color.new(#ff5252, 30)
+p_ha_o = plot(show_ha_band ? ha_o2 : na, title="Smoothed HA Open", color=ha_c2 >= ha_o2 ? ha_bull_col : ha_bear_col, linewidth=1)
+p_ha_c = plot(show_ha_band ? ha_c2 : na, title="Smoothed HA Close", color=ha_c2 >= ha_o2 ? ha_bull_col : ha_bear_col, linewidth=1)
+fill(p_ha_o, p_ha_c, color=ha_c2 >= ha_o2 ? color.new(#00e676, 82) : color.new(#ff5252, 82), title="Smoothed HA Cloud")
+
+plot(show_atrs_line ? atrs_stop : na, title="ATRS Trailing Stop", color=close >= atrs_stop ? color.new(#00bcd4, 15) : color.new(#ff7043, 15), linewidth=2, style=plot.style_linebr)
+
+in_pos = strategy.position_size != 0
+plot(show_levels and in_pos ? tr_stop : na, title="Active Stop-Loss", color=color.new(#ff5252, 10), linewidth=1, style=plot.style_linebr)
+plot(show_levels and in_pos and use_partial_tp and not tr_t1_hit ? tr_t1 : na, title="Active Target 1", color=color.new(#ffd54f, 10), linewidth=1, style=plot.style_linebr)
+plot(show_levels and in_pos ? tr_t2 : na, title="Active Target 2", color=color.new(#00e676, 10), linewidth=1, style=plot.style_linebr)
+
+plotshape(long_entry_cond, title="A4P Long Entry", style=shape.labelup, location=location.belowbar, color=#00e676, textcolor=color.black, text="LONG", size=size.small)
+plotshape(short_entry_cond, title="A4P Short Entry", style=shape.labeldown, location=location.abovebar, color=#ff5252, textcolor=color.white, text="SHORT", size=size.small)
+
+// =============================================================================
+// 5. Live HUD Table (Top-Right)
+// =============================================================================
+var table hud = table.new(position.top_right, 2, 7, bgcolor=color.new(#131722, 12), border_color=color.new(color.gray, 65), border_width=1)
+if show_hud and barstate.islast
+    string ad_txt  = not has_vol ? "N/A (No Vol)" : ad_bull ? "BULL" : ad_bear ? "BEAR" : "NEUTRAL"
+    color  ad_col  = not has_vol ? color.gray : ad_bull ? #00e676 : ad_bear ? #ff5252 : color.silver
+    string vsa_txt = not has_vol ? "N/A" : vsa_absorption ? "ABSORPTION" : vsa_bull_thrust ? "BULL THRUST" : vsa_bear_thrust ? "BEAR THRUST" : "NEUTRAL"
+    color  vsa_col = not has_vol ? color.gray : vsa_absorption ? color.orange : vsa_bull_thrust ? #00e676 : vsa_bear_thrust ? #ff5252 : color.silver
+    string adx_txt = weak_di ? "WEAK-DI CHOP" : adx >= adx_eff_th ? (di_plus > di_minus ? "TREND UP" : "TREND DN") : "LOW ADX"
+    color  adx_col = weak_di ? #ffbf00 : adx >= adx_eff_th ? (di_plus > di_minus ? #00e676 : #ff5252) : color.silver
+    string sig_txt = long_setup ? "LONG READY" : short_setup ? "SHORT READY" : "WAIT"
+    color  sig_col = long_setup ? #00e676 : short_setup ? #ff5252 : color.silver
+
+    table.cell(hud, 0, 0, "A4P Bayes + EV", text_color=color.white, text_size=size.small, bgcolor=color.new(#1e222d, 0))
+    table.cell(hud, 1, 0, sig_txt, text_color=sig_col, text_size=size.small, bgcolor=color.new(#1e222d, 0))
+
+    table.cell(hud, 0, 1, "Posterior B / S", text_color=color.silver, text_size=size.tiny)
+    table.cell(hud, 1, 1, str.tostring(post_bull * 100.0, "#.1") + "% / " + str.tostring(post_bear * 100.0, "#.1") + "%", text_color=post_bull >= post_bear ? #00e676 : #ff5252, text_size=size.tiny)
+
+    table.cell(hud, 0, 2, "Eff Prob L / S", text_color=color.silver, text_size=size.tiny)
+    table.cell(hud, 1, 2, str.tostring(p_eff_long * 100.0, "#.1") + "% / " + str.tostring(p_eff_short * 100.0, "#.1") + "%", text_color=p_eff_long >= min_post_prob ? #00e676 : p_eff_short >= min_post_prob ? #ff5252 : color.silver, text_size=size.tiny)
+
+    table.cell(hud, 0, 3, "EV L / S (ATR)", text_color=color.silver, text_size=size.tiny)
+    table.cell(hud, 1, 3, str.tostring(ev_long_atr, "#.##") + " / " + str.tostring(ev_short_atr, "#.##"), text_color=net_ev_atr >= 0.05 ? #00e676 : net_ev_atr <= -0.05 ? #ff5252 : color.silver, text_size=size.tiny)
+
+    table.cell(hud, 0, 4, "A/D Flow", text_color=color.silver, text_size=size.tiny)
+    table.cell(hud, 1, 4, ad_txt, text_color=ad_col, text_size=size.tiny)
+
+    table.cell(hud, 0, 5, "VSA State", text_color=color.silver, text_size=size.tiny)
+    table.cell(hud, 1, 5, vsa_txt, text_color=vsa_col, text_size=size.tiny)
+
+    table.cell(hud, 0, 6, "ADX / DI Regime", text_color=color.silver, text_size=size.tiny)
+    table.cell(hud, 1, 6, adx_txt + " (" + str.tostring(adx, "#.1") + ")", text_color=adx_col, text_size=size.tiny)

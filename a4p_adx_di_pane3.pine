@@ -1,0 +1,37 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © BullBearWizard318
+//@version=5
+// Pane 3 Indicator: ADX & DI with Dynamic Threshold + Weak-DI Chop Detector (Aligned 1:1 with A4P Strategy)
+indicator("A4P ADX / DI Regime (Pane 3)", shorttitle="A4P-ADX-P3", overlay=false)
+
+// =============================================================================
+// Inputs (Aligned with A4P Strategy Pane 3 Defaults)
+// =============================================================================
+grp_p3 = "ADX / DI Reference (Pane 3)"
+adx_len     = input.int(14, "ADX / DI Length", minval=2, group=grp_p3)
+adx_min_th  = input.float(20.0, "Minimum ADX Threshold", minval=5.0, maxval=50.0, step=1.0, group=grp_p3)
+adx_dyn_len = input.int(50, "ADX Dynamic Threshold Period", minval=5, maxval=200, step=5, group=grp_p3)
+use_dyn_adx = input.bool(false, "Use Dynamic ADX Threshold", group=grp_p3)
+
+// =============================================================================
+// Core Calculation (Wilder DMI — 1:1 Mirror of Strategy Pane 3)
+// =============================================================================
+[di_plus, di_minus, adx] = ta.dmi(adx_len, adx_len)
+adx_dyn_th = math.max(nz(ta.sma(adx, adx_dyn_len), adx_min_th), adx_min_th)
+adx_eff_th = use_dyn_adx ? adx_dyn_th : adx_min_th
+
+uptrend   = adx >= adx_eff_th and di_plus > di_minus
+downtrend = adx >= adx_eff_th and di_minus > di_plus
+weak_di   = ((di_plus > adx_eff_th and di_minus < adx_eff_th) or (di_minus > adx_eff_th and di_plus < adx_eff_th)) and (adx < adx_eff_th)
+
+// =============================================================================
+// Plots & Regime Shading
+// =============================================================================
+plot(di_plus, title="DI+", color=#00e676, linewidth=1)
+plot(di_minus, title="DI-", color=#ff5252, linewidth=1)
+plot(adx, title="ADX", color=#2962ff, linewidth=2)
+plot(adx_dyn_th, title="Dynamic ADX Threshold", color=color.new(color.gray, 45), linewidth=1, style=plot.style_line)
+
+hline(adx_min_th, "Minimum ADX Threshold", color=color.new(color.silver, 40), linestyle=hline.style_dotted)
+
+bgcolor(weak_di ? color.new(#ffbf00, 82) : uptrend ? color.new(#00e676, 90) : downtrend ? color.new(#ff5252, 90) : na, title="Trend / Weak-DI Regime")
